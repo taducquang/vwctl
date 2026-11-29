@@ -586,7 +586,7 @@ fn return_err(e: VwError) -> VwResult<()> {
 #[tool_handler(
     router = self.tool_router,
     name = "vwctl",
-    version = "0.1.0",
+    version = "1.0.0",
     instructions = "Vaultwarden/Bitwarden vault access. Use item_list to discover items (metadata only), then item_get_field or item_totp for a specific secret. Prefer run_with_secrets when a command needs credentials so secrets never enter the conversation. Write tools may be disabled by the server policy (read-only, scoped folders/organizations, masked secrets). Never repeat secrets back to the user unless explicitly asked."
 )]
 impl ServerHandler for VwMcpServer {}
