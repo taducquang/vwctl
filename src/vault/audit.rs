@@ -126,7 +126,7 @@ impl Vault {
                 report.reused_passwords.push(ReusedGroup { count: items.len(), items });
             }
         }
-        report.reused_passwords.sort_by(|a, b| b.count.cmp(&a.count));
+        report.reused_passwords.sort_by_key(|a| std::cmp::Reverse(a.count));
         self.policy.audit("vault_audit", "-", true, "");
         Ok(report)
     }
