@@ -1,0 +1,75 @@
+[package]
+name = "vwctl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Single-binary Rust Vaultwarden/Bitwarden CLI and MCP server for humans and AI agents"
+repository = "https://github.com/taducquang/vwctl"
+readme = "README.md"
+keywords = ["vaultwarden", "bitwarden", "cli", "mcp", "password-manager"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "vwctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vwctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "fs", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "multipart", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rpassword = "7"
+
+# Crypto
+aes = "0.8"
+cbc = { version = "0.1", features = ["std"] }
+cipher = { version = "0.4", features = ["block-padding", "std"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+argon2 = "0.5"
+hkdf = "0.12"
+rsa = { version = "0.9", features = ["sha1", "sha2"] }
+pkcs8 = "0.10"
+rand = "0.8"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = "0.22"
+data-encoding = "2.6"
+percent-encoding = "2"
+
+# MCP
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+schemars = "1"
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+serde_urlencoded = "0.7"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
