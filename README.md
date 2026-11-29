@@ -39,7 +39,9 @@ cd vwctl
 cargo install --path .
 ```
 
-Prebuilt binaries for Linux, macOS and Windows are attached to GitHub releases when a `v*` tag is pushed.
+Prebuilt binaries for Linux, macOS (Apple Silicon and Intel) and Windows, plus a `SHA256SUMS.txt`, are attached to every [GitHub release](https://github.com/taducquang/vwctl/releases).
+
+Releases are automatic: bump `version` in `Cargo.toml` and push to `main` (or push a `v*` tag). CI runs the tests, builds all binaries, creates the `v<version>` tag if it does not exist yet and publishes the release. Pushes that do not change the version never create a release.
 
 ## Quick start
 

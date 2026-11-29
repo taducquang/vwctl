@@ -203,6 +203,8 @@ impl Mcp {
             )
             .await;
         assert_eq!(init["result"]["serverInfo"]["name"], "vwctl");
+        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(init["result"]["instructions"].as_str().is_some_and(|s| s.contains("item_list")));
         m.notify("notifications/initialized").await;
         m
     }

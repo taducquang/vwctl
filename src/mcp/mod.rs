@@ -10,7 +10,7 @@ use crate::vault::sends::SendInput;
 use crate::vault::{ItemFilter, Vault};
 use crate::models::api::cipher_type;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -583,13 +583,16 @@ fn return_err(e: VwError) -> VwResult<()> {
     Err(e)
 }
 
-#[tool_handler(
-    router = self.tool_router,
-    name = "vwctl",
-    version = "1.0.0",
-    instructions = "Vaultwarden/Bitwarden vault access. Use item_list to discover items (metadata only), then item_get_field or item_totp for a specific secret. Prefer run_with_secrets when a command needs credentials so secrets never enter the conversation. Write tools may be disabled by the server policy (read-only, scoped folders/organizations, masked secrets). Never repeat secrets back to the user unless explicitly asked."
-)]
-impl ServerHandler for VwMcpServer {}
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for VwMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("vwctl", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Vaultwarden/Bitwarden vault access. Use item_list to discover items (metadata only), then item_get_field or item_totp for a specific secret. Prefer run_with_secrets when a command needs credentials so secrets never enter the conversation. Write tools may be disabled by the server policy (read-only, scoped folders/organizations, masked secrets). Never repeat secrets back to the user unless explicitly asked.",
+            )
+    }
+}
 
 /// Serve the MCP protocol on stdin/stdout until the client disconnects.
 pub async fn serve(settings: Settings, policy: AccessPolicy, offline: bool) -> VwResult<()> {
