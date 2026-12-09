@@ -1,22 +1,36 @@
-//! MCP (Model Context Protocol) server exposing the vault to AI agents over stdio.
+//! MCP (Model Context Protocol) server exposing the vault to AI agents over stdio or Streamable HTTP.
 
 use crate::config::Settings;
 use crate::error::{Result as VwResult, VwError};
 use crate::generator::{self, PassphraseOptions, PasswordOptions};
+use crate::models::api::cipher_type;
 use crate::policy::AccessPolicy;
 use crate::vault::exec::{EnvMapping, ExecOptions};
 use crate::vault::items::ItemInput;
 use crate::vault::sends::SendInput;
 use crate::vault::{ItemFilter, Vault};
-use crate::models::api::cipher_type;
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 /// Maximum age of the in-memory vault before it is re-synchronized automatically.
 const STALE_SECS: i64 = 300;
@@ -59,12 +73,20 @@ macro_rules! with_vault {
     ($self:ident, $v:ident, $body:expr) => {{
         let mut guard = $self.vault.lock().await;
         let res: VwResult<Value> = async {
+            if !$self.offline {
+                if let Some(v) = guard.as_mut() {
+                    match v.sync_if_stale(STALE_SECS).await {
+                        Ok(()) => {}
+                        Err(VwError::Auth(_)) => {
+                            // Refresh token expired or revoked; drop cached vault and re-open.
+                            *guard = None;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             if guard.is_none() {
                 *guard = Some(Vault::open(&$self.settings, $self.policy.clone(), $self.offline).await?);
-            } else if !$self.offline {
-                if let Some(v) = guard.as_mut() {
-                    v.sync_if_stale(STALE_SECS).await?;
-                }
             }
             let $v = guard.as_mut().expect("vault initialized above");
             $body
@@ -605,5 +627,236 @@ pub async fn serve(settings: Settings, policy: AccessPolicy, offline: bool) -> V
         .waiting()
         .await
         .map_err(|e| VwError::Config(format!("MCP server stopped unexpectedly: {e}")))?;
+    Ok(())
+}
+
+/// Configuration for Streamable HTTP MCP transport.
+pub struct HttpConfig {
+    /// Socket address to bind to (e.g. `127.0.0.1:8080` or `0.0.0.0:8080`).
+    pub bind: String,
+    /// HTTP mount path for the MCP endpoint (default `/mcp`).
+    pub path: String,
+    /// Optional Bearer / `X-API-Key` authentication token.
+    pub auth_token: Option<Zeroizing<String>>,
+    /// Allow binding to a non-loopback address without `auth_token`.
+    pub allow_unauthenticated: bool,
+    /// Allowed `Host` header values (`*` disables host validation).
+    pub allowed_hosts: Vec<String>,
+    /// Serve Streamable HTTP statelessly (no `Mcp-Session-Id`, JSON responses preferred).
+    pub stateless: bool,
+}
+
+#[derive(Clone)]
+struct AuthState {
+    token_sha256: Option<Arc<Zeroizing<[u8; 32]>>>,
+}
+
+fn sha256_bytes(s: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(s.as_bytes());
+    hasher.finalize().into()
+}
+
+fn extract_auth_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    if let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some((scheme, token)) = raw.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let t = token.trim();
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    if let Some(raw) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+async fn require_auth(State(auth): State<AuthState>, req: Request, next: Next) -> Response {
+    let Some(expected) = auth.token_sha256.as_ref() else {
+        return next.run(req).await;
+    };
+    let authorized = extract_auth_token(req.headers())
+        .map(|provided| {
+            let digest = Zeroizing::new(sha256_bytes(provided));
+            bool::from(digest.as_ref().ct_eq(expected.as_ref().as_slice()))
+        })
+        .unwrap_or(false);
+    if authorized {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"vwctl-mcp\"")],
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+async fn health() -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "name": "vwctl",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+fn normalize_http_path(path: &str) -> VwResult<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(VwError::Config("HTTP MCP path cannot be empty".into()));
+    }
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let cleaned = if with_slash.len() > 1 {
+        with_slash.trim_end_matches('/').to_string()
+    } else {
+        with_slash
+    };
+    Ok(cleaned)
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    if let Ok(addr) = bind.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = bind
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']').map(|(h, _)| h))
+        .unwrap_or_else(|| bind.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind));
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Build the Streamable HTTP axum [`Router`] and shutdown [`CancellationToken`].
+pub fn build_http_router(
+    settings: Settings,
+    policy: AccessPolicy,
+    offline: bool,
+    http: &HttpConfig,
+) -> VwResult<(Router, CancellationToken)> {
+    let token_sha256 = match http.auth_token.as_ref() {
+        Some(t) => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return Err(VwError::Config("VW_MCP_AUTH_TOKEN / --auth-token cannot be empty".into()));
+            }
+            Some(Arc::new(Zeroizing::new(sha256_bytes(trimmed))))
+        }
+        None => None,
+    };
+
+    if token_sha256.is_none() && !http.allow_unauthenticated && !is_loopback_bind(&http.bind) {
+        return Err(VwError::Config(format!(
+            "refusing to bind HTTP MCP server to non-loopback address '{}' without --auth-token (VW_MCP_AUTH_TOKEN); pass --allow-unauthenticated to override",
+            http.bind
+        )));
+    }
+
+    if !is_loopback_bind(&http.bind) && !policy.disable_exec {
+        tracing::warn!(
+            "HTTP MCP server is bound to non-loopback address '{}' with run_with_secrets enabled; consider setting --disable-exec (VW_MCP_DISABLE_EXEC=true)",
+            http.bind
+        );
+    }
+
+    let path = normalize_http_path(&http.path)?;
+    let ct = CancellationToken::new();
+
+    let mut cfg = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(!http.stateless)
+        .with_json_response(true)
+        .with_cancellation_token(ct.child_token());
+
+    if http.allowed_hosts.iter().any(|h| h.trim() == "*") {
+        cfg = cfg.disable_allowed_hosts();
+    } else if !http.allowed_hosts.is_empty() {
+        let hosts: Vec<String> = http
+            .allowed_hosts
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !hosts.is_empty() {
+            cfg = cfg.with_allowed_hosts(hosts);
+        }
+    }
+
+    let server = VwMcpServer::new(settings, policy, offline);
+    let mcp_service: StreamableHttpService<VwMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(move || Ok(server.clone()), Default::default(), cfg);
+
+    let auth_state = AuthState { token_sha256 };
+    let mcp_router = if path == "/" {
+        Router::new().fallback_service(mcp_service)
+    } else {
+        Router::new().nest_service(&path, mcp_service)
+    }
+    .layer(middleware::from_fn_with_state(auth_state, require_auth));
+
+    let router = if path == "/health" {
+        mcp_router
+    } else {
+        Router::new().route("/health", get(health)).merge(mcp_router)
+    };
+
+    Ok((router, ct))
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+/// Serve the MCP protocol over Streamable HTTP until interrupted.
+pub async fn serve_http(
+    settings: Settings,
+    policy: AccessPolicy,
+    offline: bool,
+    http: HttpConfig,
+) -> VwResult<()> {
+    let path = normalize_http_path(&http.path)?;
+    let (router, ct) = build_http_router(settings, policy, offline, &http)?;
+    let listener = tokio::net::TcpListener::bind(&http.bind)
+        .await
+        .map_err(|e| VwError::Config(format!("failed to bind HTTP MCP server on '{}': {e}", http.bind)))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| VwError::Config(format!("failed to inspect local bind address: {e}")))?;
+
+    tracing::info!("vwctl MCP Streamable HTTP listening on http://{local_addr}{path}");
+    eprintln!("vwctl MCP Streamable HTTP listening on http://{local_addr}{path}");
+
+    let shutdown_ct = ct.clone();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_ct.cancel();
+        })
+        .await
+        .map_err(|e| VwError::Config(format!("HTTP MCP server exited with error: {e}")))?;
+
     Ok(())
 }

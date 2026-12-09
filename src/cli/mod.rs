@@ -104,7 +104,7 @@ pub enum Command {
     /// Generate passwords and passphrases
     #[command(subcommand)]
     Generate(GenerateCmd),
-    /// Start the MCP server on stdio
+    /// Start the MCP server (stdio by default, or Streamable HTTP with --http)
     Mcp(McpArgs),
 }
 
@@ -638,7 +638,7 @@ pub enum GenerateCmd {
     },
 }
 
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct McpArgs {
     /// Reject every tool that modifies the vault
     #[arg(long, env = "VW_MCP_READ_ONLY")]
@@ -658,6 +658,43 @@ pub struct McpArgs {
     /// Append a JSONL audit trail to this file
     #[arg(long, env = "VW_MCP_AUDIT_LOG")]
     pub audit_log: Option<PathBuf>,
+    /// Serve MCP over Streamable HTTP on this address (e.g. 0.0.0.0:8080) instead of stdio
+    #[arg(long, env = "VW_MCP_HTTP")]
+    pub http: Option<String>,
+    /// HTTP endpoint path when --http is enabled
+    #[arg(long, env = "VW_MCP_HTTP_PATH", default_value = "/mcp")]
+    pub http_path: String,
+    /// Require this Bearer token (Authorization: Bearer or X-API-Key) for HTTP MCP requests
+    #[arg(long, env = "VW_MCP_AUTH_TOKEN", hide_env_values = true)]
+    pub auth_token: Option<String>,
+    /// Allow binding HTTP MCP to a non-loopback address without --auth-token
+    #[arg(long, env = "VW_MCP_ALLOW_UNAUTHENTICATED")]
+    pub allow_unauthenticated: bool,
+    /// Allowed Host header values in HTTP mode (comma-separated, or `*` to allow any host)
+    #[arg(long = "allowed-host", env = "VW_MCP_ALLOWED_HOSTS", value_delimiter = ',')]
+    pub allowed_hosts: Vec<String>,
+    /// Use stateless Streamable HTTP (no Mcp-Session-Id required; prefers JSON responses)
+    #[arg(long, env = "VW_MCP_STATELESS")]
+    pub stateless: bool,
+}
+
+impl std::fmt::Debug for McpArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpArgs")
+            .field("read_only", &self.read_only)
+            .field("mask_secrets", &self.mask_secrets)
+            .field("allow_folders", &self.allow_folders)
+            .field("allow_orgs", &self.allow_orgs)
+            .field("disable_exec", &self.disable_exec)
+            .field("audit_log", &self.audit_log)
+            .field("http", &self.http)
+            .field("http_path", &self.http_path)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "********"))
+            .field("allow_unauthenticated", &self.allow_unauthenticated)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("stateless", &self.stateless)
+            .finish()
+    }
 }
 
 impl McpArgs {
@@ -670,6 +707,17 @@ impl McpArgs {
             disable_exec: self.disable_exec,
             audit_log: self.audit_log.clone(),
         }
+    }
+
+    pub fn http_config(&self) -> Option<crate::mcp::HttpConfig> {
+        self.http.as_ref().map(|bind| crate::mcp::HttpConfig {
+            bind: bind.clone(),
+            path: self.http_path.clone(),
+            auth_token: self.auth_token.clone().map(Zeroizing::new),
+            allow_unauthenticated: self.allow_unauthenticated,
+            allowed_hosts: self.allowed_hosts.clone(),
+            stateless: self.stateless,
+        })
     }
 }
 
@@ -1031,7 +1079,11 @@ pub async fn run(cli: Cli) -> Result<i32> {
             }
         },
         Command::Mcp(args) => {
-            crate::mcp::serve(settings, args.policy(), cli.offline).await?;
+            if let Some(http) = args.http_config() {
+                crate::mcp::serve_http(settings, args.policy(), cli.offline, http).await?;
+            } else {
+                crate::mcp::serve(settings, args.policy(), cli.offline).await?;
+            }
         }
     }
     Ok(0)

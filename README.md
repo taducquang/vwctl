@@ -27,7 +27,7 @@
 | **Attachments** | Encrypted upload, download and delete |
 | **Emergency access** | List, invite, initiate, approve, reject, delete |
 | **Vault tools** | Unencrypted Bitwarden JSON export / import, purge, password and passphrase generator, security audit (weak, reused, insecure and expired credentials) |
-| **MCP server** | 34 tools, stdio transport, read-only / mask / scope / audit guardrails |
+| **MCP server** | 34 tools, stdio and Streamable HTTP transports, Bearer auth, read-only / mask / scope / audit guardrails |
 
 ## Install
 
@@ -113,7 +113,7 @@ vwctl env prod-db --shell powershell | Invoke-Expression
 
 ## MCP server for AI agents
 
-`vwctl mcp` speaks the Model Context Protocol over stdio. It starts instantly and opens the vault lazily on the first vault tool call, so a misconfigured credential never breaks the client's tool discovery.
+`vwctl mcp` speaks the Model Context Protocol over **stdio** by default, or over **Streamable HTTP** when `--http <addr>` (`VW_MCP_HTTP`) is set. It starts instantly and opens the vault lazily on the first vault tool call, so a misconfigured credential never breaks the client's tool discovery.
 
 ### Configure the vault credentials
 
@@ -145,6 +145,29 @@ Claude Code:
 ```bash
 claude mcp add vaultwarden --env VW_SESSION="<session key>" -- vwctl mcp --read-only
 ```
+
+### Streamable HTTP (remote / multi-client)
+
+To share one MCP endpoint across multiple machines or remote agents, run `vwctl mcp --http` behind TLS (for example, using the included `Dockerfile`):
+
+```bash
+export VW_SERVER="https://vault.example.com"
+export VW_EMAIL="ai-vault@example.com"
+export VW_MASTER_PASSWORD="..."
+export VW_MCP_AUTH_TOKEN="<strong random token>"
+vwctl mcp --http 0.0.0.0:8080 --allowed-host vault-mcp.example.com --read-only --disable-exec
+```
+
+Clients connect to `https://vault-mcp.example.com/mcp` with `Authorization: Bearer <token>` (or `X-API-Key: <token>`). An unauthenticated `GET /health` endpoint is exposed for container healthchecks. Binding to a non-loopback address refuses to start unless `--auth-token` (`VW_MCP_AUTH_TOKEN`) is set (or `--allow-unauthenticated` is passed explicitly).
+
+| Flag | Environment variable | Effect |
+| --- | --- | --- |
+| `--http <addr>` | `VW_MCP_HTTP` | Serve Streamable HTTP on `<addr>` (e.g. `0.0.0.0:8080`) instead of stdio |
+| `--http-path <path>` | `VW_MCP_HTTP_PATH` | Mount path for the MCP endpoint (default `/mcp`) |
+| `--auth-token <token>` | `VW_MCP_AUTH_TOKEN` | Require `Authorization: Bearer <token>` or `X-API-Key: <token>` |
+| `--allowed-host <host>` | `VW_MCP_ALLOWED_HOSTS` | Allowed `Host` headers (comma-separated, or `*` behind a trusted reverse proxy) |
+| `--stateless` | `VW_MCP_STATELESS` | Stateless Streamable HTTP (no `Mcp-Session-Id`; JSON responses preferred) |
+| `--allow-unauthenticated` | `VW_MCP_ALLOW_UNAUTHENTICATED` | Allow non-loopback `--http` without `--auth-token` |
 
 ### Guardrails
 
@@ -192,6 +215,7 @@ Read-only tools carry the MCP `readOnlyHint` annotation and destructive tools ca
 | `VW_CONFIG_DIR` | Directory for stored state |
 | `VW_LOG` | Log filter, e.g. `debug` |
 | `VW_MCP_READ_ONLY`, `VW_MCP_MASK_SECRETS`, `VW_MCP_ALLOW_FOLDERS`, `VW_MCP_ALLOW_ORGS`, `VW_MCP_DISABLE_EXEC`, `VW_MCP_AUDIT_LOG` | MCP guardrails (see above) |
+| `VW_MCP_HTTP`, `VW_MCP_HTTP_PATH`, `VW_MCP_AUTH_TOKEN`, `VW_MCP_ALLOWED_HOSTS`, `VW_MCP_STATELESS`, `VW_MCP_ALLOW_UNAUTHENTICATED` | Streamable HTTP MCP transport options |
 
 ## Development
 

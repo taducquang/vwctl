@@ -432,3 +432,260 @@ async fn mcp_guardrail_flags() {
     assert!(err && text.contains("disabled"), "{text}");
     m.finish().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// MCP over Streamable HTTP
+// ---------------------------------------------------------------------------------------------
+
+fn parse_mcp_http_payload(content_type: &str, body: &str) -> Value {
+    if content_type.contains("text/event-stream") {
+        let mut last = None;
+        for line in body.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        last = Some(v);
+                    }
+                }
+            }
+        }
+        last.unwrap_or_else(|| panic!("no JSON-RPC event found in SSE stream: {body}"))
+    } else {
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"))
+    }
+}
+
+#[tokio::test]
+async fn mcp_http_rejects_unauthenticated_non_loopback() {
+    let mock = Mock::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = base_cmd(&mock, dir.path());
+    c.args(["mcp", "--http", "0.0.0.0:0"]);
+    let out = run(c, None).await;
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("without --auth-token"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn mcp_http_streamable_stateful_and_stateless() {
+    let mock = Mock::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = vwctl::config::Settings {
+        server: Some(mock.base.clone()),
+        email: Some(EMAIL.into()),
+        master_password: Some(zeroize::Zeroizing::new(PASSWORD.into())),
+        config_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let policy = vwctl::policy::AccessPolicy {
+        read_only: true,
+        disable_exec: true,
+        allow_folders: vec!["Work".into()],
+        ..Default::default()
+    };
+
+    // 1. Stateful Streamable HTTP with Bearer auth
+    let http_cfg = vwctl::mcp::HttpConfig {
+        bind: "127.0.0.1:0".into(),
+        path: "/mcp".into(),
+        auth_token: Some(zeroize::Zeroizing::new("secret-mcp-token".into())),
+        allow_unauthenticated: false,
+        allowed_hosts: vec!["*".into()],
+        stateless: false,
+    };
+    let (router, ct) = vwctl::mcp::build_http_router(settings.clone(), policy.clone(), false, &http_cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // /health is unauthenticated
+    let health = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    let health_json: Value = health.json().await.unwrap();
+    assert_eq!(health_json["status"], "ok");
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "test-http", "version": "1.0" }
+        }
+    });
+
+    // Missing auth -> 401
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    // Wrong auth -> 401
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", "Bearer wrong-token")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    // Valid Bearer auth -> initialize
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", "Bearer secret-mcp-token")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let session_id = r
+        .headers()
+        .get("mcp-session-id")
+        .expect("stateful mode returns mcp-session-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let ctype = r
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let init_resp = parse_mcp_http_payload(&ctype, &r.text().await.unwrap());
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "vwctl");
+
+    // notifications/initialized
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", "Bearer secret-mcp-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+
+    // tools/call item_list -> scoped to Work folder, metadata only
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", "Bearer secret-mcp-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "item_list", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let list_resp = parse_mcp_http_payload(&ctype, &r.text().await.unwrap());
+    let list_text = list_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(list_text.contains("GitHub") && !list_text.contains("Visa") && !list_text.contains("Gh-Pass-1!"));
+
+    // tools/call item_create -> blocked by --read-only
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", "Bearer secret-mcp-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "item_create", "arguments": { "itemType": "note", "name": "nope" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let create_resp = parse_mcp_http_payload(&ctype, &r.text().await.unwrap());
+    assert_eq!(create_resp["result"]["isError"], true);
+
+    // tools/call run_with_secrets -> blocked by --disable-exec
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("Authorization", "Bearer secret-mcp-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "run_with_secrets", "arguments": { "program": "echo", "args": ["hi"] } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let exec_resp = parse_mcp_http_payload(&ctype, &r.text().await.unwrap());
+    assert_eq!(exec_resp["result"]["isError"], true);
+
+    ct.cancel();
+    handle.abort();
+
+    // 2. Stateless Streamable HTTP with X-API-Key header & JSON response
+    let stateless_cfg = vwctl::mcp::HttpConfig {
+        bind: "127.0.0.1:0".into(),
+        path: "/mcp".into(),
+        auth_token: Some(zeroize::Zeroizing::new("api-key-token".into())),
+        allow_unauthenticated: false,
+        allowed_hosts: vec!["*".into()],
+        stateless: true,
+    };
+    let (router, ct2) = vwctl::mcp::build_http_router(settings, policy, false, &stateless_cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle2 = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let r = client
+        .post(format!("{base}/mcp"))
+        .header("X-API-Key", "api-key-token")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "item_get_field", "arguments": { "item": "GitHub", "field": "password" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(ctype.contains("application/json"), "expected JSON response, got {ctype}");
+    let field_resp: Value = r.json().await.unwrap();
+    let field_text = field_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(field_text.contains("Gh-Pass-1!"), "{field_text}");
+
+    // Ensure no plaintext secrets were ever transmitted to the mock Vaultwarden server
+    let bodies = mock.all_bodies();
+    assert!(!bodies.contains("Gh-Pass-1!"));
+    assert!(!bodies.contains("ghp_supersecrettoken"));
+
+    ct2.cancel();
+    handle2.abort();
+}
