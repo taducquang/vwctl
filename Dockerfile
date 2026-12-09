@@ -7,10 +7,12 @@ RUN mkdir -p src \
     && printf 'pub fn _dummy() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
     && cargo build --release --locked \
-    && rm -rf src target/release/deps/vwctl* target/release/vwctl
+    && rm -rf src target/release/.fingerprint/vwctl-* target/release/deps/vwctl* target/release/deps/libvwctl* target/release/vwctl
 
 COPY src ./src
-RUN cargo build --release --locked
+RUN touch src/lib.rs src/main.rs \
+    && cargo build --release --locked \
+    && ./target/release/vwctl --version
 
 FROM debian:bookworm-slim
 RUN apt-get update \
