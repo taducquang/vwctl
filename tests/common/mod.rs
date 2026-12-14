@@ -418,14 +418,26 @@ fn route(st: &mut St, method: &str, seg: &[&str], headers: &HeaderMap, body: &[u
     let find = |st: &St, id: &str| st.ciphers.iter().position(|c| c["id"] == id);
 
     match (method, seg) {
-        ("GET", ["api", "sync"]) => json_resp(200, json!({
-            "profile": {
-                "id": "user-1", "name": "Alice", "email": EMAIL, "key": st.protected_key, "privateKey": st.private_key_enc,
-                "organizations": [{"id": ORG_ID, "name": "Acme Corp", "key": st.org_key_enc, "type": 0, "status": 2, "enabled": true}]
-            },
-            "folders": st.folders, "collections": st.collections, "ciphers": st.ciphers, "sends": st.sends,
-            "policies": [], "object": "sync"
-        })),
+        ("GET", ["api", "sync"]) => {
+            let show_ssh = headers
+                .get("bitwarden-client-version")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v >= "2024.12.0");
+            let ciphers: Vec<Value> = st
+                .ciphers
+                .iter()
+                .filter(|c| show_ssh || c["type"] != json!(5))
+                .cloned()
+                .collect();
+            json_resp(200, json!({
+                "profile": {
+                    "id": "user-1", "name": "Alice", "email": EMAIL, "key": st.protected_key, "privateKey": st.private_key_enc,
+                    "organizations": [{"id": ORG_ID, "name": "Acme Corp", "key": st.org_key_enc, "type": 0, "status": 2, "enabled": true}]
+                },
+                "folders": st.folders, "collections": st.collections, "ciphers": ciphers, "sends": st.sends,
+                "policies": [], "object": "sync"
+            }))
+        }
         ("GET", ["api", "accounts", "profile"]) => json_resp(200, json!({"email": EMAIL, "id": "user-1"})),
         ("GET", ["api", "accounts", "revision-date"]) => json_resp(200, json!(1700000000000i64)),
 

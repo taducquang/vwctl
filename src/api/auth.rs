@@ -1,6 +1,6 @@
 //! Authentication endpoints: prelogin, password / API-key / refresh-token grants.
 
-use super::{device_type, error_from_response, now_ts, ApiClient, Tokens, CLIENT_NAME, CLIENT_VERSION};
+use super::{device_type, error_from_response, now_ts, ApiClient, Tokens, BITWARDEN_CLIENT_VERSION, CLIENT_NAME};
 use crate::crypto::{KdfParams, KdfType};
 use crate::error::{Result, VwError};
 use crate::models::api::{PreloginResponse, TokenResponse};
@@ -20,7 +20,7 @@ impl ApiClient {
     fn identity_headers(&self, rb: reqwest::RequestBuilder, email: Option<&str>) -> reqwest::RequestBuilder {
         let rb = rb
             .header("Bitwarden-Client-Name", CLIENT_NAME)
-            .header("Bitwarden-Client-Version", CLIENT_VERSION)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
             .header("Device-Type", device_type().to_string());
         match email {
             Some(e) => rb.header("Auth-Email", URL_SAFE_NO_PAD.encode(e.trim().to_lowercase())),

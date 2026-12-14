@@ -17,6 +17,9 @@ pub use auth::TwoFactor;
 
 pub const CLIENT_NAME: &str = "cli";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Bitwarden client version header advertised to the server (Vaultwarden >= 1.33 filters out
+/// SSH key ciphers from `/api/sync` unless `Bitwarden-Client-Version >= 2024.12.0`).
+pub const BITWARDEN_CLIENT_VERSION: &str = "2025.12.0";
 
 #[derive(Debug, Clone, Default)]
 pub struct Tokens {
@@ -243,7 +246,7 @@ impl ApiClient {
             .request(method, url)
             .bearer_auth(token)
             .header("Bitwarden-Client-Name", CLIENT_NAME)
-            .header("Bitwarden-Client-Version", CLIENT_VERSION)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
             .header("Device-Type", device_type().to_string())
     }
 
