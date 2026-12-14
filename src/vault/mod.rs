@@ -631,6 +631,7 @@ impl Vault {
         let key = self.item_key(plain)?;
         let mut out = plain.clone();
         out.attachments.clear();
+        out.encrypted_for = self.sync.profile.id.clone();
         visit_cipher_strings(&mut out, &mut encrypt_slot(&key))?;
         Ok(out)
     }

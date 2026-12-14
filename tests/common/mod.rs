@@ -431,6 +431,9 @@ fn route(st: &mut St, method: &str, seg: &[&str], headers: &HeaderMap, body: &[u
 
         // ---- ciphers ----
         ("POST", ["api", "ciphers"]) => {
+            if j.get("encryptedFor").and_then(|v| v.as_str()) != Some("user-1") {
+                return err(422, "Missing or invalid encryptedFor");
+            }
             let mut c = j.clone();
             c["id"] = json!(uid());
             c["revisionDate"] = json!(now());
@@ -441,6 +444,9 @@ fn route(st: &mut St, method: &str, seg: &[&str], headers: &HeaderMap, body: &[u
             json_resp(200, c)
         }
         ("POST", ["api", "ciphers", "create"]) => {
+            if j["cipher"].get("encryptedFor").and_then(|v| v.as_str()) != Some("user-1") {
+                return err(422, "Missing or invalid encryptedFor");
+            }
             let mut c = j["cipher"].clone();
             c["id"] = json!(uid());
             c["revisionDate"] = json!(now());
@@ -476,6 +482,9 @@ fn route(st: &mut St, method: &str, seg: &[&str], headers: &HeaderMap, body: &[u
                 ids.push(id);
             }
             let mut ciphers = j["ciphers"].as_array().cloned().unwrap_or_default();
+            if ciphers.iter().any(|c| c.get("encryptedFor").and_then(|v| v.as_str()) != Some("user-1")) {
+                return err(422, "Missing or invalid encryptedFor");
+            }
             for r in j["folderRelationships"].as_array().cloned().unwrap_or_default() {
                 let (k, v) = (r["key"].as_u64().unwrap() as usize, r["value"].as_u64().unwrap() as usize);
                 ciphers[k]["folderId"] = json!(ids[v]);
@@ -494,6 +503,9 @@ fn route(st: &mut St, method: &str, seg: &[&str], headers: &HeaderMap, body: &[u
         },
         ("PUT", ["api", "ciphers", id]) => match find(st, id) {
             Some(i) => {
+                if j.get("encryptedFor").and_then(|v| v.as_str()) != Some("user-1") {
+                    return err(422, "Missing or invalid encryptedFor");
+                }
                 let old = st.ciphers[i].clone();
                 let mut c = j.clone();
                 for k in ["id", "attachments", "collectionIds", "deletedDate", "creationDate", "organizationId"] {

@@ -81,6 +81,7 @@ impl Vault {
             let folder_ref = c.folder_id.take();
             c.id = None;
             c.key = None;
+            c.encrypted_for = self.sync.profile.id.clone();
             c.organization_id = None;
             c.collection_ids.clear();
             c.attachments.clear();

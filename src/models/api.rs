@@ -228,7 +228,7 @@ pub struct Cipher {
     pub fields: Vec<CipherField>,
     #[serde(deserialize_with = "null_default")]
     pub password_history: Vec<PasswordHistory>,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_default")]
     pub attachments: Vec<Attachment>,
     #[serde(deserialize_with = "null_default")]
     pub collection_ids: Vec<String>,
@@ -241,6 +241,9 @@ pub struct Cipher {
     /// Per-item encryption key (wrapped with the user / organization key).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// User UUID this cipher was encrypted for (required by Vaultwarden >= 1.34 / Bitwarden web-v2025.6.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_for: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
